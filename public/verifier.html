@@ -90,7 +90,7 @@
               Trascina qui i file batch JSON o <span class="text-emerald-400 underline">clicca per selezionarli</span>
             </div>
             <div class="text-xs text-slate-500">
-              Puoi caricare più batch contemporaneamente per verificare la continuità sequenziale (<code class="text-slate-400">prev_batch_hash</code>), l'ancoraggio on-chain e le prove Arbiscan.
+              Puoi caricare più batch contemporaneamente per verificare la continuità sequenziale (<code class="text-slate-400">prev_batch_hash</code>), l'ancoraggio on-chain e la completezza rispetto agli eventi <code class="text-slate-400">BatchAnchored</code>.
             </div>
           </div>
         </div>
@@ -125,6 +125,17 @@
           <span id="chainSummaryBadge" class="text-[11px] font-mono px-2.5 py-0.5 rounded font-semibold"></span>
         </div>
         <div id="chainTimelineContainer" class="space-y-2 text-xs font-mono max-h-72 overflow-y-auto pr-1"></div>
+      </div>
+
+      <!-- PANNELLO VERIFICA DI COMPLETEZZA ON-CHAIN (BatchAnchored) -->
+      <div id="onChainCompletenessPanel" class="hidden bg-slate-900/95 border border-slate-700 rounded-xl p-4 space-y-3">
+        <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-2">
+          <h3 class="text-xs font-bold uppercase tracking-wider text-indigo-400 flex items-center gap-1.5">
+            <span>🔎</span> Audit Completezza On-Chain (Confronto Eventi <code class="text-sky-300">BatchAnchored</code>)
+          </h3>
+          <span id="completenessSummaryBadge" class="text-[11px] font-mono px-2.5 py-0.5 rounded font-semibold"></span>
+        </div>
+        <div id="completenessContainer" class="space-y-2 text-xs font-mono max-h-60 overflow-y-auto pr-1"></div>
       </div>
 
       <!-- BARRA FILTRI & TABELLA LOG -->
@@ -190,6 +201,7 @@
     let lastLoadedBatchesMap = {};
     let verifiedRowsModel = [];
     let onChainTxCache = {};
+    let cachedOnChainEvents = [];
 
     window.addEventListener("DOMContentLoaded", async () => {
       const ok = await requireAuth("verifier");
@@ -226,9 +238,11 @@
       lastLoadedBatchesMap = {};
       verifiedRowsModel = [];
       onChainTxCache = {};
+      cachedOnChainEvents = [];
       document.getElementById("batchFileInput").value = "";
       document.getElementById("batchSummaryBar").classList.add("hidden");
       document.getElementById("chainAuditPanel").classList.add("hidden");
+      document.getElementById("onChainCompletenessPanel").classList.add("hidden");
       document.getElementById("batchResultsContainer").classList.add("hidden");
       document.getElementById("reverifyBtn").classList.add("hidden");
 
@@ -427,23 +441,27 @@
 
     async function fetchOnChainBatchProofs(batchIds) {
       const missingIds = batchIds.filter(id => id && !onChainTxCache[id]);
-      if (missingIds.length === 0) return;
+      if (missingIds.length === 0 && cachedOnChainEvents.length > 0) return;
 
       try {
         const currentBlock = await provider.getBlockNumber();
         const fromBlock = Math.max(0, currentBlock - 150000);
         const filter = contract.filters.BatchAnchored();
         const events = await contract.queryFilter(filter, fromBlock, "latest");
+        cachedOnChainEvents = events;
 
-        const targetSet = new Set(missingIds.map(id => id.toLowerCase()));
+        const targetSet = new Set(batchIds.map(id => id.toLowerCase()));
         const indexedTopicsMap = {};
-        for (const id of missingIds) {
+        for (const id of batchIds) {
           indexedTopicsMap[ethers.keccak256(ethers.toUtf8Bytes(id)).toLowerCase()] = id;
         }
 
         for (const ev of events) {
           const args = ev.args;
           const rawBatchId = (args.batchId !== undefined) ? args.batchId : args[0];
+          const rawRoot = (args.merkleRoot !== undefined) ? args.merkleRoot : args[1];
+          const rootStr = (rawRoot && typeof rawRoot === "object") ? (rawRoot.hash || rawRoot.toString()) : String(rawRoot || "");
+          const recorder = String((args.recorder !== undefined) ? args.recorder : args[2] || "");
           let matchedBatchId = null;
 
           if (typeof rawBatchId === "string" && targetSet.has(rawBatchId.toLowerCase())) {
@@ -461,12 +479,117 @@
               txHash: ev.transactionHash,
               blockNumber: ev.blockNumber,
               timestamp: ts,
-              logCount: count
+              logCount: count,
+              recorder: recorder.toLowerCase(),
+              merkleRoot: rootStr.toLowerCase()
             };
           }
         }
       } catch (err) {
         console.warn("Impossibile recuperare eventi BatchAnchored:", err);
+      }
+    }
+
+    function evaluateOnChainCompleteness(batchesMap, onChainRootCache) {
+      const panel = document.getElementById("onChainCompletenessPanel");
+      const container = document.getElementById("completenessContainer");
+      const badge = document.getElementById("completenessSummaryBadge");
+
+      const loadedBatchIds = Object.keys(batchesMap).filter(Boolean);
+      const matchedProofs = loadedBatchIds.map(id => onChainTxCache[id]).filter(Boolean);
+
+      if (matchedProofs.length === 0 || cachedOnChainEvents.length === 0) {
+        panel.classList.add("hidden");
+        return;
+      }
+
+      panel.classList.remove("hidden");
+
+      const recorders = [...new Set(matchedProofs.map(p => p.recorder).filter(Boolean))];
+      const minLoadedBlock = Math.min(...matchedProofs.map(p => p.blockNumber));
+
+      const loadedBatchIdHashes = new Set(
+        loadedBatchIds.map(id => ethers.keccak256(ethers.toUtf8Bytes(id)).toLowerCase())
+      );
+      const loadedRoots = new Set(
+        loadedBatchIds
+          .map(id => (onChainRootCache[id] || batchesMap[id].merkle_root || "").toLowerCase())
+          .filter(Boolean)
+      );
+
+      let totalOnChainInWindow = 0;
+      const missingOnChain = [];
+
+      for (const ev of cachedOnChainEvents) {
+        if (ev.blockNumber < minLoadedBlock) continue;
+        const args = ev.args;
+        const recorder = String((args.recorder !== undefined) ? args.recorder : args[2] || "").toLowerCase();
+        if (!recorders.includes(recorder)) continue;
+
+        totalOnChainInWindow++;
+
+        const rawBatchId = (args.batchId !== undefined) ? args.batchId : args[0];
+        let evBatchHash = "";
+        if (rawBatchId && typeof rawBatchId === "object" && rawBatchId.hash) {
+          evBatchHash = rawBatchId.hash.toLowerCase();
+        } else if (ev.topics && ev.topics[1]) {
+          evBatchHash = ev.topics[1].toLowerCase();
+        } else if (typeof rawBatchId === "string") {
+          evBatchHash = ethers.keccak256(ethers.toUtf8Bytes(rawBatchId)).toLowerCase();
+        }
+
+        const rawRoot = (args.merkleRoot !== undefined) ? args.merkleRoot : args[1];
+        const evRoot = ((rawRoot && typeof rawRoot === "object") ? (rawRoot.hash || rawRoot.toString()) : String(rawRoot || "")).toLowerCase();
+
+        if (!loadedBatchIdHashes.has(evBatchHash) && !loadedRoots.has(evRoot)) {
+          missingOnChain.push({
+            recorder,
+            merkleRoot: evRoot,
+            blockNumber: ev.blockNumber,
+            timestamp: Number((args.timestamp !== undefined) ? args.timestamp : args[3] || 0),
+            logCount: Number((args.logCount !== undefined) ? args.logCount : args[4] || 0),
+            txHash: ev.transactionHash
+          });
+        }
+      }
+
+      if (missingOnChain.length === 0) {
+        badge.className = "text-[11px] font-mono px-2.5 py-0.5 rounded font-semibold bg-emerald-950 text-emerald-300 border border-emerald-700";
+        badge.innerText = `COMPLETO ON-CHAIN (${totalOnChainInWindow}/${totalOnChainInWindow} batch) ✓`;
+        container.innerHTML = `
+          <div class="p-2.5 rounded-lg bg-emerald-950/40 border border-emerald-800/60 text-emerald-200">
+            Tutti i <b>${totalOnChainInWindow}</b> eventi <code>BatchAnchored</code> emessi on-chain dall'host dal blocco <b>#${minLoadedBlock}</b> fino a <code>latest</code> corrispondono ai file JSON caricati. Nessun batch mancante in coda o rimosso.
+          </div>
+        `;
+      } else {
+        badge.className = "text-[11px] font-mono px-2.5 py-0.5 rounded font-semibold bg-rose-950 text-rose-300 border border-rose-700";
+        badge.innerText = `🚨 ${missingOnChain.length} BATCH ON-CHAIN MANCANTI`;
+
+        let html = `
+          <div class="p-2.5 rounded-lg bg-rose-950/50 border border-rose-700 text-rose-200">
+            <b>Attenzione:</b> dal blocco <b>#${minLoadedBlock}</b> fino a <code>latest</code> risultano <b>${totalOnChainInWindow}</b> batch ancorati on-chain per questo host, ma <b>${missingOnChain.length}</b> non sono presenti tra i file JSON caricati (possibile cancellazione di batch in coda o riscrittura della catena locale).
+          </div>
+        `;
+
+        for (const m of missingOnChain) {
+          const dt = m.timestamp > 0 ? new Date(m.timestamp * 1000).toLocaleString() : "N/D";
+          html += `
+            <div class="p-2.5 rounded-lg bg-slate-950 border border-rose-800/70 flex flex-wrap items-center justify-between gap-2">
+              <div class="space-y-0.5">
+                <div class="text-rose-300 font-bold">
+                  ⚠️ Batch On-Chain Assente Localmente &bull; Blocco #${m.blockNumber} (${dt})
+                </div>
+                <div class="text-[11px] text-slate-400">
+                  Merkle Root: <code class="text-amber-300">${m.merkleRoot.slice(0, 18)}...</code> &bull; Log inclusi: <b class="text-slate-200">${m.logCount}</b>
+                </div>
+              </div>
+              <a href="https://sepolia.arbiscan.io/tx/${m.txHash}" target="_blank" class="px-2.5 py-1 rounded text-[10px] font-bold bg-indigo-950 hover:bg-indigo-900 text-indigo-300 border border-indigo-700 transition whitespace-nowrap">
+                Verifica TX su Arbiscan &nearr;
+              </a>
+            </div>
+          `;
+        }
+        container.innerHTML = html;
       }
     }
 
@@ -818,6 +941,7 @@
       populateSeqFilterDropdown(entries);
       applyLogFilters();
       evaluateBatchHashChain(batchesMap, rootCache, computedBatchRoots);
+      evaluateOnChainCompleteness(batchesMap, rootCache);
       document.getElementById("batchFileInput").value = "";
     }
   </script>
